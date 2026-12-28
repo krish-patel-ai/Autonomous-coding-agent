@@ -28,6 +28,12 @@ def test_describe_other_nodes():
         == "1 test function generated"
 
 
+def test_reviewer_fallback_is_a_warning():
+    step = describe_step("reviewer", {"review": "Kept tested code: polished version failed to run"}, {})
+    assert step.status == "warn" and "failed to run" in step.detail
+    assert describe_step("reviewer", {"review": "Polished and explained"}, {}).status == "pass"
+
+
 def test_long_details_are_truncated():
     step = describe_step("security", {"is_secure": False, "error": "x" * 500}, {})
     assert len(step.detail) == 90 and step.detail.endswith("…")

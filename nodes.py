@@ -643,7 +643,7 @@ EXPLANATION:
     explanation= ""
 
     if "FINAL_CODE:" in content and "EXPLANATION:" in content:
-        parts      = content.split("EXPLANATION:")
+        parts      = content.split("EXPLANATION:", 1)
         code_part  = parts[0].replace("FINAL_CODE:", "").strip()
         final_code  = strip_code_fences(code_part)
         explanation = parts[1].strip()
@@ -654,11 +654,54 @@ EXPLANATION:
     if not explanation:
         explanation = "Code completed successfully. See final code above."
 
+    # The polished version is new, untested code. Ship it only if it still
+    # parses, keeps every public function, and (when the original passed the
+    # tester) still runs cleanly; otherwise keep the version that was tested.
+    review = "Polished and explained"
+    problem = polish_problem(code, final_code, must_run=bool(state.get("passed")))
+    if problem:
+        print(f"⚠️ Polished code rejected ({problem}); keeping tested code")
+        final_code = code
+        review = f"Kept tested code: polished version {problem}"
+
     return {
         "final_code":  final_code,
         "explanation": explanation,
-        "review":      "Polished and explained"
+        "review":      review,
     }
+
+
+def _public_functions(tree: ast.Module) -> set[str]:
+    return {n.name for n in tree.body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and not n.name.startswith("_")}
+
+
+def polish_problem(tested: str, polished: str, must_run: bool) -> str:
+    """Why the reviewer's rewrite can't replace the tested code ('' if it can)."""
+    if not polished.strip():
+        return "was empty"
+    if polished.strip() == tested.strip():
+        return ""
+    try:
+        polished_tree = ast.parse(polished)
+    except SyntaxError as e:
+        return f"has a syntax error at line {e.lineno}"
+    try:
+        missing = _public_functions(ast.parse(tested)) - _public_functions(polished_tree)
+    except SyntaxError:
+        missing = set()
+    if missing:
+        return f"dropped or renamed {', '.join(sorted(missing))}"
+    if must_run:
+        try:
+            run = sandbox.run_python(polished, timeout=TEST_TIMEOUT)
+        except sandbox.SandboxUnavailableError:
+            raise
+        except Exception as e:
+            return f"could not be run ({e})"
+        if not run.ok or not run.stdout.strip():
+            return "failed to run"
+    return ""
 # ─────────────────────────────────────────
 # NODE 13 — EXPLAINER (passthrough)
 # ─────────────────────────────────────────

@@ -259,6 +259,8 @@ if run:
                 result.get("complexity_retries", 0), result.get("reflection_retries", 0), "–", "–",
             )],
         })
+        if result.get("review", "").startswith("Kept tested code"):
+            st.caption(result["review"])
         if result.get("reflection_notes"):
             st.caption(f"Reflection notes: {result['reflection_notes']}")
         st.markdown("**Step trace**")

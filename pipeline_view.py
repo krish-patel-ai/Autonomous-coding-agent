@@ -95,7 +95,11 @@ def describe_step(node: str, update: dict, state: dict, seconds: float = 0.0) ->
         else:
             status, detail = "fail", f"not approved ({score}/10)"
     elif node == "reviewer":
-        status, detail = "pass", "code polished and explained"
+        review = update.get("review", "")
+        if review.startswith("Kept tested code"):
+            status, detail = "warn", _first_line(review)
+        else:
+            status, detail = "pass", "code polished and explained"
     elif node == "explainer":
         status, detail = "pass", "done"
 

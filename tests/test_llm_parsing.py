@@ -66,6 +66,36 @@ def test_reviewer_default_explanation(fake_llm):
     assert nodes.reviewer(make_state(code="x = 0"))["explanation"].startswith("Code completed")
 
 
+def test_reviewer_keeps_polished_code_that_still_runs(fake_llm):
+    polished = SQUARE_CODE.replace('"""Return n squared."""', '"""Return the square of n."""')
+    fake_llm({"reviewer": f"FINAL_CODE:\n{polished}\nEXPLANATION:\nok"})
+    out = nodes.reviewer(make_state(code=SQUARE_CODE, passed=True))
+    assert out["final_code"] == polished.strip()
+    assert out["review"] == "Polished and explained"
+
+
+def test_reviewer_rejects_polish_that_crashes(fake_llm):
+    broken = SQUARE_CODE.replace("print(square(4))", "print(square(4) / 0)")
+    fake_llm({"reviewer": f"FINAL_CODE:\n{broken}\nEXPLANATION:\nok"})
+    out = nodes.reviewer(make_state(code=SQUARE_CODE, passed=True))
+    assert out["final_code"] == SQUARE_CODE
+    assert out["review"] == "Kept tested code: polished version failed to run"
+
+
+def test_reviewer_rejects_polish_that_renames_function(fake_llm):
+    renamed = SQUARE_CODE.replace("square", "sq")
+    fake_llm({"reviewer": f"FINAL_CODE:\n{renamed}\nEXPLANATION:\nok"})
+    out = nodes.reviewer(make_state(code=SQUARE_CODE, passed=True))
+    assert out["final_code"] == SQUARE_CODE
+    assert "dropped or renamed square" in out["review"]
+
+
+def test_reviewer_rejects_polish_with_syntax_error(fake_llm):
+    fake_llm({"reviewer": "FINAL_CODE:\ndef square(n:\nEXPLANATION:\nok"})
+    out = nodes.reviewer(make_state(code=SQUARE_CODE))
+    assert out["final_code"] == SQUARE_CODE and "syntax error" in out["review"]
+
+
 def test_explainer_passthrough():
     assert nodes.explainer(make_state(explanation="hi")) == {"explanation": "hi"}
     assert nodes.explainer(make_state(explanation=""))["explanation"].startswith("Code completed")
