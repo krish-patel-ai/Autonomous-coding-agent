@@ -1,0 +1,54 @@
+# docker compose up --build
+#   UI  -> http://localhost:8501
+#   API -> http://localhost:8000/docs
+#
+# Put GROQ_API_KEY in .env (see .env.example). Inside compose the sandbox
+# backend is "local": the containers have no Docker socket, so generated code
+# runs as an isolated, resource-limited subprocess with a stripped
+# environment, and the hardened container below is the outer boundary.
+# Mounting /var/run/docker.sock to get the docker backend is deliberately not
+# done: it would give the app (and anything that escapes the sandbox) root on
+# the host.
+
+x-agent: &agent
+  build: .
+  image: autonomous-coding-agent:latest
+  environment:
+    GROQ_API_KEY: ${GROQ_API_KEY:-}
+    GROQ_MODEL: ${GROQ_MODEL:-}
+    SANDBOX_BACKEND: local
+    MEMORY_DIR: /data/memory
+  volumes:
+    - memory:/data
+  tmpfs:
+    - /tmp:size=256m
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 256
+  mem_limit: 2g
+  restart: unless-stopped
+
+services:
+  api:
+    <<: *agent
+    command: ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports: ["8000:8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+  ui:
+    <<: *agent
+    ports: ["8501:8501"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+volumes:
+  memory:
