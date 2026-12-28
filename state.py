@@ -1,7 +1,7 @@
 
 # state.py — Shared State for Autonomous Python Coding Agent
 
-from typing import TypedDict # pyhton class that lets us to define dictionary with specific key names 
+from typing import TypedDict  # dict with fixed, typed keys
 
 
 class State(TypedDict):
@@ -28,4 +28,6 @@ class State(TypedDict):
     reflection_ok:      bool
     reflection_notes:   str
     confidence_score:   int
+    generated_tests_passed: bool  # did the model-written tests pass (informational)
+    sandbox_backend:    str   # "docker" or "local": where generated code actually ran
 

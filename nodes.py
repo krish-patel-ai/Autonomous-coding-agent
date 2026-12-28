@@ -1,33 +1,107 @@
 
 # nodes.py — All 13 nodes for Autonomous Python Coding Agent
 
-import os
 import ast
-import subprocess
-import re
 import hashlib
-import importlib.util
-import tempfile
+import logging
+import re
+import threading
 
-from langchain_groq import ChatGroq
 from langchain_core.messages import HumanMessage, SystemMessage
-import chromadb
 
+import config
+import sandbox
 from state import State
 
-# ── LLM ──────────────────────────────────
-llm = ChatGroq(model="openai/gpt-oss-120b", temperature=0)
+log = logging.getLogger(__name__)
 
-# ── CHROMADB ─────────────────────────────
-chroma_client     = chromadb.Client()
-memory_collection = chroma_client.get_or_create_collection("bug_fixes")
+# ── LLM ──────────────────────────────────
+# Created on first use, not at import, so the graph can be built and tested
+# without a key. Tests (and alternative providers) inject one with set_llm().
+_llm = None
+_llm_lock = threading.Lock()
+
+
+def get_llm():
+    """Return the shared chat model, creating the Groq client on first use."""
+    global _llm
+    if _llm is None:
+        with _llm_lock:
+            if _llm is None:
+                config.require_groq_key()
+                from langchain_groq import ChatGroq
+                _llm = ChatGroq(model=config.model_name(), temperature=0)
+    return _llm
+
+
+def set_llm(llm) -> None:
+    """Replace the chat model (any object with .invoke(messages) -> .content)."""
+    global _llm
+    _llm = llm
+
+
+# ── CHROMADB MEMORY ──────────────────────
+# Also lazy. MEMORY_DIR switches to a PersistentClient so fixes survive
+# restarts; without it the store lives as long as the process. If chromadb
+# is missing or fails to start, memory is simply disabled.
+_UNSET = object()
+_memory = _UNSET
+_memory_lock = threading.Lock()
+
+
+def get_memory():
+    """Return the bug-fix collection, or None if memory is unavailable."""
+    global _memory
+    if _memory is _UNSET:
+        with _memory_lock:
+            if _memory is _UNSET:
+                try:
+                    import chromadb
+                    path = config.memory_dir()
+                    client = chromadb.PersistentClient(path=path) if path else chromadb.Client()
+                    _memory = client.get_or_create_collection("bug_fixes")
+                except Exception as exc:  # memory is an optimisation, never fatal
+                    log.warning("Bug-fix memory disabled: %s", exc)
+                    _memory = None
+    return _memory
+
+
+def set_memory(collection) -> None:
+    """Replace the memory store (None disables it)."""
+    global _memory
+    _memory = collection
+
+
+# ── HELPERS ──────────────────────────────
+_FENCE_BLOCK = re.compile(r"```[ \t]*[\w+-]*[ \t]*\n(.*?)```", re.DOTALL)
+_FENCE_LINE = re.compile(r"^[ \t]*```[\w+-]*[ \t]*$", re.MULTILINE)
+
+
+def strip_code_fences(text: str) -> str:
+    """Extract code from an LLM reply that may wrap it in markdown fences.
+
+    If the reply contains fenced blocks, the longest one is returned (models
+    sometimes add a short usage block or prose around the real code).
+    Otherwise stray fence lines are removed and the rest is kept.
+    """
+    if not text:
+        return ""
+    blocks = _FENCE_BLOCK.findall(text)
+    if blocks:
+        return max(blocks, key=len).strip()
+    return _FENCE_LINE.sub("", text).strip()
+
+
+def current_code(state: State) -> str:
+    """The latest attempt: the debugger's fix if there is one, else the code."""
+    return state["fixed_code"] if state.get("fixed_code") else state["code"]
 
 # ─────────────────────────────────────────
 # NODE 1 — PLANNER
 # ─────────────────────────────────────────
 def planner(state: State):
     print("\n📋 Planner thinking...")
-    response = llm.invoke([
+    response = get_llm().invoke([
         SystemMessage(content="You are a coding planner. Break tasks into clear steps."),
         HumanMessage(content=f"""
 Break this coding task into clear steps:
@@ -49,16 +123,17 @@ def coder(state: State):
     print("\n💻 Coder writing code...")
 
     past_fixes = ""
-    if state["error"]:
+    memory = get_memory() if state["error"] else None
+    if memory is not None:
         try:
-            results = memory_collection.query(query_texts=[state["error"]], n_results=2)
-            if results["documents"][0]:
+            results = memory.query(query_texts=[state["error"]], n_results=2)
+            if results["documents"] and results["documents"][0]:
                 past_fixes = "\n".join(results["documents"][0])
                 print("🧠 Found past fixes in memory!")
         except Exception:
             pass
 
-    response = llm.invoke([
+    response = get_llm().invoke([
         SystemMessage(content="""You are an expert Python developer.
 Write clean working Python code WITH type hints on every function.
 Return ONLY the code — no explanation, no markdown, no backticks."""),
@@ -81,20 +156,34 @@ Write complete working Python code only:
 """)
     ])
 
-    code = response.content
-    code = re.sub(r"```python", "", code)
-    code = re.sub(r"```", "", code)
-    code = code.strip()
+    code = strip_code_fences(response.content)
 
     print(f"Code written ({len(code.splitlines())} lines)")
     return {"code": code, "error": "", "fixed_code": "", "reflection_notes": ""}
+
+def find_unavailable_imports(tree: ast.AST) -> list[str]:
+    """Top-level modules imported by `tree` that the sandbox cannot provide."""
+    missing = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            # A relative import has nothing to resolve against in a single file.
+            names = ["." * node.level + (node.module or "")] if node.level else [node.module or ""]
+        else:
+            continue
+        for name in names:
+            if name.startswith(".") or not sandbox.is_module_available(name):
+                missing.add(name.split(".")[0] if not name.startswith(".") else name)
+    return sorted(missing)
+
 
 # ─────────────────────────────────────────
 # NODE 3 — AST VALIDATOR
 # ─────────────────────────────────────────
 def ast_validator(state: State):
     print("\n🌳 AST Validator checking syntax...")
-    code = state["fixed_code"] if state["fixed_code"] else state["code"]
+    code = current_code(state)
 
     try:
         tree = ast.parse(code)
@@ -105,34 +194,16 @@ def ast_validator(state: State):
     # Hard-fail on hallucinated imports: catching this here is cheaper than
     # letting it slide through to the Tester, where it would just crash with
     # ModuleNotFoundError anyway and burn a Tester retry instead of an AST one.
-    hallucinated_imports = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                base = alias.name.split(".")[0]
-                try:
-                    found = importlib.util.find_spec(base) is not None
-                except (ImportError, ValueError, ModuleNotFoundError):
-                    found = False
-                if not found:
-                    hallucinated_imports.append(base)
-        elif isinstance(node, ast.ImportFrom):
-            if node.module:
-                base = node.module.split(".")[0]
-                try:
-                    found = importlib.util.find_spec(base) is not None
-                except (ImportError, ValueError, ModuleNotFoundError):
-                    found = False
-                if not found:
-                    hallucinated_imports.append(base)
-
-    if hallucinated_imports:
-        unknown = list(set(hallucinated_imports))
-        print(f"❌ Hallucinated/unavailable imports: {unknown}")
+    # Imports are checked against what the sandbox offers (standard library
+    # plus hypothesis), not against the host, so packages that happen to be
+    # installed next to the agent (langchain, chromadb, ...) are rejected too.
+    unavailable = find_unavailable_imports(tree)
+    if unavailable:
+        print(f"❌ Hallucinated/unavailable imports: {unavailable}")
         return {
             "ast_valid": False,
-            "error": f"Unknown or unavailable imports: {unknown}. "
-                     f"Rewrite using only the Python standard library or already-imported packages."
+            "error": f"Unknown or unavailable imports: {unavailable}. "
+                     f"Rewrite using only the Python standard library."
         }
 
     # Missing return type hints stay a soft warning, not a hard failure.
@@ -152,9 +223,9 @@ def ast_validator(state: State):
 # ─────────────────────────────────────────
 def test_generator(state: State):
     print("\n🧬 Test Generator creating tests...")
-    code = state["fixed_code"] if state["fixed_code"] else state["code"]
+    code = current_code(state)
 
-    response = llm.invoke([
+    response = get_llm().invoke([
         SystemMessage(content="""You are a Python testing expert.
 Return ONLY runnable Python test code — no markdown, no backticks."""),
         HumanMessage(content=f"""
@@ -172,10 +243,7 @@ Return ONLY runnable Python code:
 """)
     ])
 
-    tests = response.content
-    tests = re.sub(r"```python", "", tests)
-    tests = re.sub(r"```", "", tests)
-    tests = tests.strip()
+    tests = strip_code_fences(response.content)
 
     print(f"Generated {tests.count('def test_')} test functions")
     return {"generated_tests": tests}
@@ -183,71 +251,95 @@ Return ONLY runnable Python code:
 # ─────────────────────────────────────────
 # NODE 5 — TESTER
 # ─────────────────────────────────────────
+TEST_TIMEOUT = 10
+GENERATED_TESTS_TIMEOUT = 15
+
+
 def tester(state: State):
     print("\n🧪 Tester running code...")
-    code = state["fixed_code"] if state["fixed_code"] else state["code"]
+    code = current_code(state)
 
     try:
-        result = subprocess.run(
-            ["python", "-c", code],
-            capture_output=True, text=True, timeout=10
-        )
-
-        if result.returncode == 0:
-            if not result.stdout.strip():
-                print("❌ No output produced")
-                return {
-                    "test_result": "",
-                    "error": "Code ran but produced no output. Add print statements in if __name__ == '__main__'.",
-                    "passed": False
-                }
-            print("✅ Code passed!")
-
-            test_output = ""
-            if state.get("generated_tests"):
-                try:
-                    test_run = subprocess.run(
-                        ["python", "-c", state["generated_tests"]],
-                        capture_output=True, text=True, timeout=15
-                    )
-                    if test_run.returncode == 0:
-                        test_output = "✅ All generated tests passed\n" + test_run.stdout
-                    else:
-                        test_output = f"⚠️ Some tests failed:\n{test_run.stderr[:200]}"
-                except Exception as e:
-                    test_output = f"Test run error: {e}"
-
-            # Promote whichever version actually passed into "code" so every
-            # downstream node (hypothesis/benchmark/security/complexity/reviewer)
-            # keeps working on the tested version instead of silently
-            # falling back to the pre-fix original once fixed_code is cleared.
-            working_code = code
-            return {
-                "test_result": result.stdout + "\n" + test_output,
-                "error": "",
-                "passed": True,
-                "code": working_code,
-                "fixed_code": ""
-            }
-        else:
-            print(f"❌ Failed: {result.stderr[:80]}")
-            return {"test_result": "", "error": result.stderr, "passed": False}
-
-    except subprocess.TimeoutExpired:
-        return {"test_result": "", "error": "Timed out after 10 seconds", "passed": False}
+        result = sandbox.run_python(code, timeout=TEST_TIMEOUT)
+    except sandbox.SandboxUnavailableError:
+        raise  # configuration problem: retrying with the debugger won't help
     except Exception as e:
         return {"test_result": "", "error": str(e), "passed": False}
+
+    if result.timed_out:
+        return {
+            "test_result": "",
+            "error": sandbox.describe_timeout(result, TEST_TIMEOUT),
+            "passed": False,
+            "sandbox_backend": result.backend,
+        }
+
+    if result.returncode != 0:
+        print(f"❌ Failed: {result.stderr[:80]}")
+        return {
+            "test_result": "",
+            "error": result.stderr or f"Exited with code {result.returncode}",
+            "passed": False,
+            "sandbox_backend": result.backend,
+        }
+
+    if not result.stdout.strip():
+        print("❌ No output produced")
+        return {
+            "test_result": "",
+            "error": "Code ran but produced no output. Add print statements in if __name__ == '__main__'.",
+            "passed": False,
+            "sandbox_backend": result.backend,
+        }
+    print("✅ Code passed!")
+
+    # Generated tests are reported but don't block: the model wrote them too,
+    # so a failure can just as well be a wrong test as wrong code.
+    test_output = ""
+    tests_passed = False
+    if state.get("generated_tests"):
+        try:
+            test_run = sandbox.run_python(state["generated_tests"], timeout=GENERATED_TESTS_TIMEOUT)
+            if test_run.ok:
+                tests_passed = True
+                test_output = "✅ All generated tests passed\n" + test_run.stdout
+            elif test_run.timed_out:
+                test_output = "⚠️ Generated tests " + sandbox.describe_timeout(
+                    test_run, GENERATED_TESTS_TIMEOUT).lower()
+            else:
+                test_output = f"⚠️ Some tests failed:\n{test_run.stderr[-500:]}"
+        except sandbox.SandboxUnavailableError:
+            raise
+        except Exception as e:
+            test_output = f"Test run error: {e}"
+
+    # Promote whichever version actually passed into "code" so every
+    # downstream node (hypothesis/benchmark/security/complexity/reviewer)
+    # keeps working on the tested version instead of silently
+    # falling back to the pre-fix original once fixed_code is cleared.
+    return {
+        "test_result": result.stdout + "\n" + test_output,
+        "error": "",
+        "passed": True,
+        "generated_tests_passed": tests_passed,
+        "code": code,
+        "fixed_code": "",
+        "sandbox_backend": result.backend,
+    }
 
 # ─────────────────────────────────────────
 # NODE 6 — HYPOTHESIS TESTER
 # ─────────────────────────────────────────
+HYPOTHESIS_TIMEOUT = 30
+
+
 def hypothesis_tester(state: State):
     print("\n🎲 Hypothesis property-based testing...")
-    code = state["fixed_code"] if state["fixed_code"] else state["code"]
+    code = current_code(state)
     hypothesis_result = "Skipped"
 
     try:
-        response = llm.invoke([
+        response = get_llm().invoke([
             SystemMessage(content="""You are a Hypothesis testing expert.
 Return ONLY runnable Python code — no markdown, no backticks."""),
             HumanMessage(content=f"""
@@ -265,26 +357,21 @@ Return ONLY complete runnable Python code:
 """)
         ])
 
-        hyp_code = response.content
-        hyp_code = re.sub(r"```python", "", hyp_code)
-        hyp_code = re.sub(r"```", "", hyp_code)
-        hyp_code = hyp_code.strip()
+        hyp_code = strip_code_fences(response.content)
+        result = sandbox.run_python(hyp_code, timeout=HYPOTHESIS_TIMEOUT)
 
-        result = subprocess.run(
-            ["python", "-c", hyp_code],
-            capture_output=True, text=True, timeout=30
-        )
-
-        if result.returncode == 0:
+        if result.timed_out:
+            hypothesis_result = "⚠️ Timed out — possible infinite loop on edge input"
+        elif result.returncode == 0:
             print("✅ Hypothesis passed!")
             hypothesis_result = "✅ Property-based tests passed with random inputs"
         else:
-            err = result.stderr[:200]
+            err = result.stderr[-300:]
             print(f"⚠️ Hypothesis edge case: {err[:80]}")
             hypothesis_result = f"⚠️ Edge case found: {err}"
 
-    except subprocess.TimeoutExpired:
-        hypothesis_result = "⚠️ Timed out — possible infinite loop on edge input"
+    except sandbox.SandboxUnavailableError:
+        raise
     except Exception as e:
         hypothesis_result = f"⚠️ Error: {str(e)[:100]}"
 
@@ -293,15 +380,37 @@ Return ONLY complete runnable Python code:
 # ─────────────────────────────────────────
 # NODE 7 — PERFORMANCE BENCHMARKER
 # ─────────────────────────────────────────
+BENCHMARK_TIMEOUT = 20
+SLOW_THRESHOLD_MS = 5000
+
+_BENCHMARK_HARNESS = """
+
+import timeit as _t
+_f = {fn_name}
+_ran = False
+for _call in [lambda: _f(100), lambda: _f('hello'),
+              lambda: _f([1,2,3,4,5]), lambda: _f('racecar'), lambda: _f(10)]:
+    try:
+        _ms = _t.timeit(_call, number=1000) * 1000
+        print('BENCHMARK:' + str(round(_ms, 2)) + 'ms')
+        _ran = True
+        break
+    except Exception:
+        continue
+if not _ran:
+    print('BENCHMARK:skipped')
+"""
+
+
 def performance_benchmarker(state: State):
     print("\n⚡ Benchmarking performance...")
-    code = state["fixed_code"] if state["fixed_code"] else state["code"]
+    code = current_code(state)
 
     # Find the target function via ast in-process — no need to re-parse
-    # inside the subprocess, so no string-embedding/quote-stripping needed.
+    # inside the sandbox, so no string-embedding/quote-stripping needed.
     try:
         tree = ast.parse(code)
-        fn_names = [n.name for n in ast.walk(tree)
+        fn_names = [n.name for n in tree.body
                     if isinstance(n, ast.FunctionDef) and not n.name.startswith("_")]
     except SyntaxError:
         fn_names = []
@@ -310,55 +419,31 @@ def performance_benchmarker(state: State):
         print("⚡ No benchmarkable function found — skipped")
         return {"benchmark_ms": 0.0}
 
-    fn_name = fn_names[0]
-    tmp_path = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".py", delete=False, encoding="utf-8"
-        ) as tmp:
-            tmp.write(code)
-            tmp.write("\n\n")
-            tmp.write(
-                "import timeit as _t\n"
-                f"_f = {fn_name}\n"
-                "_ran = False\n"
-                "for _call in [lambda: _f(100), lambda: _f('hello'), "
-                "lambda: _f([1,2,3,4,5]), lambda: _f('racecar'), lambda: _f(10)]:\n"
-                "    try:\n"
-                "        _ms = _t.timeit(_call, number=1000) * 1000\n"
-                "        print('BENCHMARK:' + str(round(_ms, 2)) + 'ms')\n"
-                "        _ran = True\n"
-                "        break\n"
-                "    except Exception:\n"
-                "        continue\n"
-                "if not _ran:\n"
-                "    print('BENCHMARK:skipped')\n"
-            )
-            tmp_path = tmp.name
-
-        result = subprocess.run(
-            ["python", tmp_path],
-            capture_output=True, text=True, timeout=20
+        result = sandbox.run_python(
+            code + _BENCHMARK_HARNESS.format(fn_name=fn_names[0]), timeout=BENCHMARK_TIMEOUT
         )
-        output = result.stdout + result.stderr
-        match  = re.search(r"BENCHMARK:([\d.]+)ms", output)
-        if match:
-            ms = float(match.group(1))
-            print(f"⚡ {ms:.2f}ms per 1000 runs")
-            if ms > 5000:
-                return {
-                    "benchmark_ms": ms,
-                    "error": f"Too slow: {ms:.0f}ms. Optimize algorithm.",
-                    "passed": False
-                }
-            return {"benchmark_ms": ms}
-        return {"benchmark_ms": 0.0}
+    except sandbox.SandboxUnavailableError:
+        raise
     except Exception as e:
         print(f"⚠️ Benchmark error: {e}")
         return {"benchmark_ms": 0.0}
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            os.remove(tmp_path)
+
+    match = re.search(r"BENCHMARK:([\d.]+)ms", result.stdout)
+    if match:
+        ms = float(match.group(1))
+        print(f"⚡ {ms:.2f}ms per 1000 runs")
+        if ms > SLOW_THRESHOLD_MS:
+            return {
+                "benchmark_ms": ms,
+                "error": f"Too slow: {ms:.0f}ms. Optimize algorithm.",
+                "passed": False
+            }
+        return {"benchmark_ms": ms}
+    # No timing (harness timed out or no probe input fit the signature): skip
+    # rather than fail. The probe inputs are guesses, and e.g. a subsets
+    # function called with 100 would never finish however good the code is.
+    return {"benchmark_ms": 0.0}
 
 # ─────────────────────────────────────────
 # NODE 8 — DEBUGGER
@@ -368,9 +453,9 @@ def debugger(state: State):
 
     # Fix on top of the most recent attempt (fixed_code), not the stale
     # original — otherwise each retry throws away the previous retry's work.
-    base_code = state["fixed_code"] if state["fixed_code"] else state["code"]
+    base_code = current_code(state)
 
-    response = llm.invoke([
+    response = get_llm().invoke([
         SystemMessage(content="""You are a Python debugger.
 Fix the exact error. Return ONLY fixed code — no markdown, no backticks."""),
         HumanMessage(content=f"""
@@ -382,20 +467,19 @@ Return complete fixed Python code only:
 """)
     ])
 
-    fixed = response.content
-    fixed = re.sub(r"```python", "", fixed)
-    fixed = re.sub(r"```", "", fixed)
-    fixed = fixed.strip()
+    fixed = strip_code_fences(response.content)
 
-    try:
-        stable_id = hashlib.md5(state["error"].encode()).hexdigest()[:8]
-        memory_collection.add(
-            documents=[f"BUG: {state['error']}\nFIX: {fixed}"],
-            ids=[f"fix_{state['retries']}_{stable_id}"]
-        )
-        print("🧠 Stored in memory!")
-    except Exception:
-        pass
+    memory = get_memory()
+    if memory is not None:
+        try:
+            stable_id = hashlib.md5(state["error"].encode()).hexdigest()[:8]
+            memory.upsert(
+                documents=[f"BUG: {state['error']}\nFIX: {fixed}"],
+                ids=[f"fix_{state['retries']}_{stable_id}"]
+            )
+            print("🧠 Stored in memory!")
+        except Exception:
+            pass
 
     return {"fixed_code": fixed, "retries": state["retries"] + 1}
 
@@ -406,7 +490,7 @@ def security_auditor(state: State):
     print("\n🔒 Security check...")
     # final_code isn't set until the reviewer node runs, which is *after*
     # this node in the graph — referencing it here was always a no-op.
-    code = state["fixed_code"] if state["fixed_code"] else state["code"]
+    code = current_code(state)
 
     dangerous = [
         ("eval(",        "Code execution via eval"),
@@ -436,7 +520,7 @@ def security_auditor(state: State):
 # ─────────────────────────────────────────
 def complexity_judge(state: State):
     print("\n📊 Complexity check...")
-    code  = state["fixed_code"] if state["fixed_code"] else state["code"]
+    code  = current_code(state)
     lines = code.split("\n")
     issues = []
 
@@ -450,7 +534,7 @@ def complexity_judge(state: State):
         issues.append("Too deeply nested")
 
     try:
-        response = llm.invoke([
+        response = get_llm().invoke([
             HumanMessage(f"Rate complexity 1-10:\n{code}\nReply ONLY a number 1-10.")
         ])
         score = int(re.search(r'\d+', response.content.strip()).group())
@@ -475,9 +559,9 @@ def complexity_judge(state: State):
 # ─────────────────────────────────────────
 def self_reflection(state: State):
     print("\n🪞 Self Reflection...")
-    code = state["fixed_code"] if state["fixed_code"] else state["code"]
+    code = current_code(state)
 
-    response = llm.invoke([
+    response = get_llm().invoke([
         SystemMessage(content="""You are a senior Python engineer.
 Reply in EXACTLY this format:
 CONFIDENCE: <1-10>
@@ -541,9 +625,9 @@ NOTES: <one sentence>"""),
 # ─────────────────────────────────────────
 def reviewer(state: State):
     print("\n✨ Reviewer polishing + explaining...")
-    code = state["fixed_code"] if state["fixed_code"] else state["code"]
+    code = current_code(state)
 
-    response = llm.invoke([
+    response = get_llm().invoke([
         SystemMessage(content="""You are a senior Python developer and teacher.
 Do TWO things and return in EXACTLY this format:
 FINAL_CODE:
@@ -561,9 +645,7 @@ EXPLANATION:
     if "FINAL_CODE:" in content and "EXPLANATION:" in content:
         parts      = content.split("EXPLANATION:")
         code_part  = parts[0].replace("FINAL_CODE:", "").strip()
-        code_part  = re.sub(r"```python", "", code_part)
-        code_part  = re.sub(r"```", "", code_part)
-        final_code  = code_part.strip()
+        final_code  = strip_code_fences(code_part)
         explanation = parts[1].strip()
     else:
         final_code  = code
