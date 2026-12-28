@@ -5,22 +5,35 @@ import argparse
 import sys
 from collections.abc import Iterator
 
-import config  # loads .env; the API key is checked at run time, not here
-
 from langgraph.graph import END, StateGraph
 
-from state import State
-from nodes import (
-    planner, coder, ast_validator, test_generator,
-    tester, hypothesis_tester, performance_benchmarker,
-    debugger, security_auditor, complexity_judge,
-    self_reflection, reviewer, explainer
-)
+import config  # loads .env; the API key is checked at run time, not here
 from edges import (
-    route_after_ast, route_after_test, route_after_hypothesis,
-    route_after_benchmark, route_after_security,
-    route_after_complexity, route_after_reflection
+    route_after_ast,
+    route_after_benchmark,
+    route_after_complexity,
+    route_after_hypothesis,
+    route_after_reflection,
+    route_after_security,
+    route_after_test,
 )
+from nodes import (
+    ast_validator,
+    coder,
+    complexity_judge,
+    debugger,
+    explainer,
+    hypothesis_tester,
+    performance_benchmarker,
+    planner,
+    reviewer,
+    security_auditor,
+    self_reflection,
+    test_generator,
+    tester,
+)
+from state import State
+
 
 # ── BUILD GRAPH ───────────────────────────
 def build_graph():

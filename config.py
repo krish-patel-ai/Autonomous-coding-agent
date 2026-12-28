@@ -16,11 +16,11 @@ if load_dotenv is not None:
 
 DEFAULT_MODEL = "openai/gpt-oss-120b"
 
-# Worst case: 1 planner + 9-node pass + 7 loops back to the coder
-# (2 security + 2 complexity + 3 reflection) * 9 nodes + 3 debugger round
-# trips * 2 + reviewer + explainer is roughly 80 steps, so 50 could raise
-# GraphRecursionError on a hard task. 120 leaves headroom.
-RECURSION_LIMIT = 120
+# Worst case: planner + up to 5 coder passes (first try, 1 security rewrite,
+# 1 complexity rewrite, 2 reflection rewrites) of ~9 nodes each + 3 debugger
+# round trips + reviewer and explainer is about 60 steps, so the old limit of
+# 50 could raise GraphRecursionError on a hard task (see test_graph.py).
+RECURSION_LIMIT = 100
 
 
 class MissingAPIKeyError(RuntimeError):

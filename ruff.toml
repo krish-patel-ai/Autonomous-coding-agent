@@ -1,0 +1,13 @@
+line-length = 110
+target-version = "py311"
+extend-exclude = ["eval/results"]
+
+[lint]
+select = ["E", "F", "I", "B"]
+# E221/E241-style alignment is not in the default E set; E741 flags `l` in
+# the original complexity heuristic and is not worth churning.
+ignore = ["E741"]
+
+[lint.per-file-ignores]
+# Prompt templates are long natural-language strings.
+"nodes.py" = ["E501"]
