@@ -5,6 +5,7 @@ Skipped unless docker is running and the image named by SANDBOX_IMAGE
 and runs `pytest -m docker`.
 """
 
+import os
 import subprocess
 
 import pytest
@@ -18,7 +19,10 @@ pytestmark = pytest.mark.docker
 def _require_docker():
     sandbox.reset_backend_cache()
     if not sandbox.docker_available():
-        pytest.skip(f"docker or image {sandbox.sandbox_image()!r} not available")
+        message = f"docker or image {sandbox.sandbox_image()!r} not available"
+        if os.environ.get("REQUIRE_DOCKER_SANDBOX"):
+            pytest.fail(message)  # CI sandbox job: a skip would hide a broken image
+        pytest.skip(message)
 
 
 def run(code, timeout=20):
