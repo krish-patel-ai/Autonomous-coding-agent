@@ -1,0 +1,11 @@
+# Test and lint dependencies. Deliberately excludes chromadb, streamlit and
+# langchain-groq: tests inject a fake LLM and fake memory store.
+pytest==9.2.0
+ruff==0.17.8
+langgraph==0.2.0
+langchain-core==0.2.43
+hypothesis==6.100.0
+python-dotenv==1.0.1
+fastapi==0.169.1
+httpx==0.29.0
+pydantic>=2.7,<3
