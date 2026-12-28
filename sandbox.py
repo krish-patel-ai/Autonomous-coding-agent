@@ -297,6 +297,9 @@ def _run_docker(code: str, timeout: float) -> SandboxResult:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+            # If the container was still starting when `docker kill` ran, make
+            # sure it doesn't outlive the CLI process.
+            subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30)
         returncode = proc.returncode
         if returncode == 128 + getattr(signal, "SIGXCPU", 0):
             timed_out = True
